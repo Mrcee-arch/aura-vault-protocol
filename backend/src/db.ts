@@ -96,10 +96,36 @@ export async function dbHealthCheck(): Promise<{ write: boolean; read: boolean }
  * Gracefully close all pools.  Call during server shutdown.
  */
 export async function closePools(): Promise<void> {
-  await Promise.all([
-    writePool?.end(),
-    readPool?.end(),
-  ]);
+  await Promise.all([writePool?.end(), readPool?.end()]);
   writePool = null;
   readPool = null;
+}
+
+/**
+ * Execute a parameterised SQL query through the circuit breaker.
+ *
+ * Accepts either a pg.Pool instance or the shorthand strings 'write' / 'read'.
+ * If the circuit breaker is OPEN the call fails immediately with a retryable
+ * PgUnavailableError — no connection attempt is made.
+ *
+ * @example
+ *   const rows = await queryWithBreaker('read', 'SELECT * FROM vault_positions WHERE wallet = $1', [address]);
+ */
+export async function queryWithBreaker<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  poolOrLabel: pg.Pool | "write" | "read",
+  sql: string,
+  params?: unknown[],
+): Promise<pg.QueryResult<T>> {
+  const { withPgCircuitBreaker } = await import(
+    "./services/pgCircuitBreaker.js"
+  );
+
+  const pool =
+    poolOrLabel === "write"
+      ? getWritePool()
+      : poolOrLabel === "read"
+        ? getReadPool()
+        : poolOrLabel;
+
+  return withPgCircuitBreaker(() => pool.query<T>(sql, params));
 }
