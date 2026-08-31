@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { getRedis } from "./redis.js";
+import { redisBreaker } from "./middleware/redisCircuitBreaker.js";
 
 export const NS = {
   AUTH_BLACKLIST: "auth:blacklist",
@@ -38,28 +39,61 @@ export function hashKey(input: string): string {
 }
 
 async function track(ns: string, hit: boolean): Promise<void> {
-  const field = hit ? "hit" : "miss";
-  await getRedis().hincrby("cache:stats", `${ns}:${field}`, 1);
+  // Skip stats tracking if circuit is open — avoid unnecessary Redis calls
+  if (!redisBreaker.shouldAllow()) return;
+  try {
+    await getRedis().hincrby("cache:stats", `${ns}:${hit ? "hit" : "miss"}`, 1);
+    redisBreaker.recordSuccess();
+  } catch {
+    redisBreaker.recordFailure();
+  }
 }
 
 export async function cacheGet<T>(ns: string, id: string): Promise<T | null> {
-  const value = await getRedis().get(key(ns, id));
-  await track(ns, value !== null);
-  if (value === null) return null;
-  return JSON.parse(value) as T;
+  if (!redisBreaker.shouldAllow()) {
+    throw new Error("REDIS_CIRCUIT_OPEN");
+  }
+  try {
+    const value = await getRedis().get(key(ns, id));
+    redisBreaker.recordSuccess();
+    await track(ns, value !== null);
+    if (value === null) return null;
+    return JSON.parse(value) as T;
+  } catch (err) {
+    redisBreaker.recordFailure();
+    throw err;
+  }
 }
 
 export async function cacheSet(
   ns: string,
   id: string,
   value: unknown,
-  ttlSeconds: number
+  ttlSeconds: number,
 ): Promise<void> {
-  await getRedis().set(key(ns, id), JSON.stringify(value), "EX", ttlSeconds);
+  if (!redisBreaker.shouldAllow()) {
+    throw new Error("REDIS_CIRCUIT_OPEN");
+  }
+  try {
+    await getRedis().set(key(ns, id), JSON.stringify(value), "EX", ttlSeconds);
+    redisBreaker.recordSuccess();
+  } catch (err) {
+    redisBreaker.recordFailure();
+    throw err;
+  }
 }
 
 export async function cacheDel(ns: string, id: string): Promise<void> {
-  await getRedis().del(key(ns, id));
+  if (!redisBreaker.shouldAllow()) {
+    throw new Error("REDIS_CIRCUIT_OPEN");
+  }
+  try {
+    await getRedis().del(key(ns, id));
+    redisBreaker.recordSuccess();
+  } catch (err) {
+    redisBreaker.recordFailure();
+    throw err;
+  }
 }
 
 // Redis SET operations for session tracking
@@ -67,7 +101,7 @@ export async function setAdd(
   ns: string,
   id: string,
   member: string,
-  ttlSeconds?: number
+  ttlSeconds?: number,
 ): Promise<void> {
   const redis = getRedis();
   const k = key(ns, id);
